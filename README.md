@@ -39,9 +39,15 @@ Each approach gets its own write-up, with a worked example, under
   current method**, the pattern this repo implements.
 - [`concepts/agenix/`](concepts/agenix/README.md) — **agenix**, the Nix-native
   approach it's modeled on.
+- [`concepts/agenix-shell/`](concepts/agenix-shell/README.md) —
+  **agenix-shell**, agenix's storage decrypted with your own key on
+  `nix develop`.
 
 See [`concepts/README.md`](concepts/README.md#comparison) for the full
-dimension-by-dimension comparison table.
+dimension-by-dimension comparison table, and
+[`concepts/agenix-migration.md`](concepts/agenix-migration.md) for whether
+agenix plus a Nix-packaged CLI could replace this loader outright (short answer:
+it replaces sealing and storage, not `ensure-env`).
 
 ## Layout
 
