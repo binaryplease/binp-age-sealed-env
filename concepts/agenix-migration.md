@@ -4,35 +4,30 @@
 `ensure-env` — be replaced by agenix for managing secrets plus a Nix package for
 handling them?
 
-**Verdict: feasible, but it is a two-thirds replacement, not a swap.** agenix
-(with `ragenix` as the edit CLI) replaces the *storage, recipient, and sealing*
-half outright and deletes the two scripts that are the most dangerous code we
-own. The *delivery* half — turning a sealed dotenv document into environment
+**Verdict: yes, as a split.** agenix replaces the *storage, recipient, and
+sealing* half outright and deletes the two scripts that handle plaintext.
+The *delivery* half — turning a sealed dotenv document into environment
 variables, with layering, a fail-loud guarantee, and availability outside a Nix
-devShell — has no agenix equivalent and must survive as a small CLI. Packaging
-that CLI with Nix is the easy part and is the right answer to "a Nix package for
-handling them".
+devShell — has no agenix equivalent, so it stays. What changes is what it is
+written in: `ensure-env` is now a **Nix package** ([`nix/ensure-env.nix`](../nix/ensure-env.nix)),
+not a Bun script that needs a checkout.
 
-Nothing here is a paper exercise: every claim below was reproduced on a scratch
-flake with a throwaway SSH key (`agenix -e`, `ragenix -e`,
-`agenix-shell.lib.installationScript`, `nix develop`). Where the answer was
-different from what the upstream docs imply, that is called out.
+Nothing here is a paper exercise: every claim was reproduced on a scratch flake
+with a throwaway SSH key (`agenix -e`, `ragenix -e`, `nix develop`), and the
+package was diffed against the TypeScript CLI on a shared vault.
 
 ## What already exists (the migration is half-done elsewhere)
 
-Three real precedents in this workspace, all of which the plan below builds on
-rather than replaces:
+Two real precedents in this workspace, both of which the plan builds on:
 
 | Where | Shape | Identity used |
 |---|---|---|
 | `binp-nixos-infra` | agenix NixOS module; `age.secrets.<name>.path` → systemd `EnvironmentFile` | machine **host** key |
-| `nixos` (personal machines) | `secrets/user.env.age` → `/run/agenix/user-env`, sourced by `fish`/`bash` `shellInit` | machine **host** key |
-| `cust-bbhs-form-generator` | `agenix-shell.lib.installationScript` in the devShell + `set -a; source $server_env_PATH` | developer's **personal** key |
+| `nixos` (personal machines) | `secrets/user.env.age` → `/run/agenix/user-env`, read by the shell at login | machine **host** key |
 
-So the server-side story is already agenix, and the developer-side story already
-has a working agenix-shell instance. The open question is only what happens to
-`ensure-env` and to the consumers that are not a NixOS service and not a
-devShell — which in exocortex is *most* of them.
+So the server-side story is already agenix. The open question was only what
+happens to `ensure-env` and to the consumers that are neither a NixOS service
+nor a devShell — which in exocortex is most of them.
 
 ## What agenix replaces outright
 
@@ -44,72 +39,127 @@ devShell — which in exocortex is *most* of them.
 | "Delete the plaintext on seal" | a deliberate default in our script | structural: plaintext never enters the project dir |
 | Adding/removing a reader | edit `recipients.txt`, re-seal each blob | edit `secrets.nix`, `ragenix --rekey` |
 | Per-file access control | none — one recipient list for the whole `secrets/` dir | native: each `.age` names its own `publicKeys` |
-| `age`/`rage` binary + `nix run` fallback resolution | `resolveAgeCommand()` | the flake pins the binary |
-| SSH identity discovery | `resolveIdentities()` | agenix / agenix-shell `identityPaths` |
-| `LC_ALL=C` workaround for `rage`'s locale crash | `AGE_CHILD_ENV` | still needed — agenix-shell already ships `LANG=C` in its generated script for the same reason |
+| `age`/`rage` binary + `nix run` fallback resolution | `resolveAgeCommand()` | pinned by the derivation |
+| SSH identity discovery | `resolveIdentities()` | kept — but see below |
 
 Two findings worth knowing before you commit to this:
 
 - **Use `ragenix`, not the bash `agenix`.** agenix 0.15 has no `--armor` flag and
   writes binary `.age` files; `ragenix` ASCII-armors by default. Armor is a
-  stated invariant of this repo (readable git diffs), and it is also why the
-  existing `nixos` and exocortex vaults are armored — they were sealed with a
-  tool that armors. Switching the edit CLI to bash `agenix` would silently turn
-  every rotation into a binary diff.
+  stated invariant of this repo (readable git diffs), and it is why the existing
+  `nixos` and exocortex vaults are armored. Switching the edit CLI to bash
+  `agenix` would silently turn every rotation into a binary diff.
 - **No re-sealing is needed to migrate.** An armored blob produced by
-  `secrets-seal.ts` decrypts unchanged through agenix and agenix-shell — the
-  format is plain `age` either way. The migration is a rules file and a flake,
-  not a re-encryption event.
+  `secrets-seal.ts` decrypts unchanged through agenix — it is plain `age` either
+  way. The migration is a rules file, not a re-encryption event.
 
 ## What agenix does not replace
 
-This is the part that decides the shape of the work. agenix's contract is *"a
-decrypted file appears at a path"*. Our contract is *"the named variables are in
-this process's environment, or the process dies with a message telling you how to
-fix it"*. The gap:
+agenix's contract is *"a decrypted file appears at a path"*. Ours is *"the named
+variables are in this process's environment, or the process dies with a message
+telling you how to fix it"*. The gap:
 
-1. **File → environment variables.** agenix hands you a path; agenix-shell hands
-   you the file's whole contents in one variable. Neither parses a dotenv
-   document. The idiom that fills the gap in the wild — `set -a; source
-   "$secret_PATH"; set +a` — is a shell eval of secret material, and it is
-   *wrong* in two ways that the scratch flake demonstrated: a value of
+1. **File → environment variables.** agenix hands you a path; nothing in it
+   parses a dotenv document. The idiom that fills the gap in the wild —
+   `set -a; source "$secret_PATH"; set +a` — is a shell eval of secret material,
+   and it is wrong in two ways that were reproduced: a value of
    `value with spaces` arrived as the empty string, and a value of
-   `$(touch /tmp/…/PWNED)` **executed on devShell entry**. Our
-   `parseDotenv` + `process.env` merge is not incidental convenience; it is the
-   safe boundary. It stays.
-2. **The fail-loud guarantee.** `ensure-env --check KEY` (and `ensureEnv()`) —
-   verify, then exit non-zero naming the missing key and the recipe to seal it.
-   agenix-shell's failure mode is a `WARNING: no readable identities found!` and
-   a shell that starts anyway with the variables unset, which is the exact
-   failure this repo built `ensureEnv` to prevent.
-3. **Name-only inspection.** `--list` (which secrets exist, and from which
-   layer, without decrypting a value onto stdout) has no counterpart.
+   `$(touch /tmp/…/PWNED)` **executed**. Parsing, not sourcing, is the safe
+   boundary.
+2. **The fail-loud guarantee.** `ensure-env --check KEY` — verify, then exit
+   non-zero naming the missing key and the recipe to seal it. A systemd unit
+   with a missing `EnvironmentFile` just starts without it.
+3. **Name-only inspection.** `--list` (which secrets exist, and from which layer,
+   without decrypting a value onto stdout) has no counterpart.
 4. **Layering.** shell env > personal override > shared vault. agenix has one
    file per secret and no precedence concept.
-5. **Everything that is not a devShell or a systemd unit.** `ensure-env` is on
-   `$PATH` in exocortex and works from any cwd, in cron, in the nightshift
-   daemon, in CI, on a non-NixOS machine, on macOS. agenix-shell only exports
-   into the shell that sources it; a child process cannot export into its
-   parent. This is why `ensure-env` emits `export` lines for `eval` and
-   `KEY="value"` lines for `NIGHTSHIFT_ENV_COMMAND` — that indirection *is* the
-   product, and no Nix mechanism removes the need for it.
+5. **Everything not activated by NixOS.** `ensure-env` works from any cwd, in
+   cron, in the nightshift daemon (`NIGHTSHIFT_ENV_COMMAND`), in CI, on macOS.
+   A child process cannot export into its parent, which is exactly why the CLI
+   emits `export` lines for `eval` and `KEY="value"` lines for a dotenv parser.
+   That indirection *is* the product.
+
+## The answer: `ensure-env`, written in Nix
+
+[`nix/ensure-env.nix`](../nix/ensure-env.nix) is the CLI as a derivation. `age`
+is pinned by the package, the script is self-contained in the store, and
+installation is `environment.systemPackages` or `nix run` — no Bun, no checkout,
+no `PATH_add` pointing into a repo.
+
+```fish
+nix run .#ensure-env -- --list          # from this flake
+nix profile install .#ensure-env        # or put it on $PATH for good
+```
+
+```nix
+# In a NixOS/home-manager config: add the overlay, then the package.
+nixpkgs.overlays = [ inputs.binp-age-sealed-env.overlays.default ];
+environment.systemPackages = [ pkgs.ensure-env ];
+```
+
+**The contract is unchanged, and that was verified rather than asserted.** On a
+scratch vault holding deliberately hostile values — spaces, embedded single and
+double quotes, backslashes, a `$(touch …)` payload, an empty value, an
+`export `-prefixed line, and a key defined in both the personal and shared
+layers — all three output formats are **byte-identical** to
+`scripts/ensure-env.ts`:
+
+```
+diff ts-export.txt nix-export.txt   # identical
+diff ts-dotenv.txt nix-dotenv.txt   # identical
+diff ts-list.txt   nix-list.txt     # identical
+```
+
+Also checked: values round-trip byte-exact through `eval` (the `$(touch …)`
+payload stayed data — the file was never created); the personal layer beats the
+shared one; a shell-exported value beats both; `--check` exits 1 with the seal
+recipe and 0 in silence; the vault is found by walking up from a nested cwd; and
+the binary works under `env -i` from `/` with no `$HOME`, no Bun, and no
+checkout anywhere.
+
+Two deviations from the TypeScript CLI, both deliberate and documented in the
+README:
+
+- **A bare invocation prints help and exits 0**, rather than exiting 2. A user
+  typing the command name wants to learn what it does.
+- **The vault is discovered, not resolved relative to the script.** A store path
+  has no project next to it, so the order is `$VAULT_SECRETS_DIR`, then a
+  directory baked in at build time, then the nearest `secrets/` at or above the
+  working directory that holds a `*.env.age`. One installed binary then serves
+  every checkout on the machine.
+
+## Considered and rejected: agenix-shell
+
+[agenix-shell](https://github.com/aciceri/agenix-shell) injects agenix secrets
+into a `nix develop` shell, decrypting with the developer's own key. It looks
+like the obvious fit and it is not, for reasons that are worth keeping written
+down:
+
+- It exports **one variable per file**, holding the whole blob — so every
+  consumer still has to turn a dotenv document into variables, and the idiom its
+  docs reach for is the `set -a; source` command-injection hazard above.
+- It only exports into the shell that sources it, so it cannot serve a CLI on
+  `$PATH`, cron, a daemon, or CI.
+- Its failure mode is a warning and a shell that starts anyway with the
+  variables unset — the opposite of the fail-loud guarantee.
+- Operationally: a re-sealed blob is invisible to Nix until `git add`, and the
+  ciphertext is copied into the world-readable Nix store.
+
+The devShell problem it solves is already solved here by other means. A Nix
+package that any shell can call covers strictly more ground.
 
 ## Line-count impact
 
 | | Lines | Fate |
 |---|---|---|
-| `scripts/secrets-seal.ts` | 97 | deleted |
-| `scripts/secrets-unseal.ts` | 84 | deleted |
-| `src/secrets.ts` — tool/identity/`age`-spawn/locale layer | ~130 | deleted **only if** you accept a Nix-only decrypt path |
-| `src/secrets.ts` — dotenv parse, layering, `ensureEnv`, `listAvailableSecrets` | ~250 | kept |
-| `scripts/ensure-env.ts` | 205 | kept, packaged with Nix |
+| `scripts/secrets-seal.ts` | 97 | deleted, once `ragenix` is adopted |
+| `scripts/secrets-unseal.ts` | 84 | deleted, same |
+| `scripts/ensure-env.ts` + the loader's `age` plumbing | ~335 | superseded by the Nix package for shell consumers; kept for in-process Bun use |
 
-So: **181 of 764 lines (24%) go unconditionally**; a further ~130 (total ~41%)
-go if the vault is always materialized by Nix. In exocortex the unconditional
-saving is larger — `secrets-seal.ts` (140) + `secrets-unseal.ts` (127) + most of
-`secrets-doctor.ts` (286, whose whole job is diagnosing "no identity matched any
-recipient", a class of failure `ragenix --rekey` and a rules file make far rarer)
-out of 1155.
+In exocortex the saving is larger: `secrets-seal.ts` (140) + `secrets-unseal.ts`
+(127) + most of `secrets-doctor.ts` (286, whose whole job is diagnosing "no
+identity matched any recipient", a class of failure that per-file rules and
+`ragenix --rekey` make far rarer) out of 1155.
 
 ## Security deltas — both directions
 
@@ -117,64 +167,30 @@ out of 1155.
 
 - Per-file recipients. Today one `recipients.txt` governs the whole directory, so
   adding a reader for one secret grants them all of them. `secrets.nix` scopes
-  each blob — the strictest posture becomes expressible.
-- No plaintext in the working tree, ever. `ragenix -e` uses a temp dir, so the
-  `secrets/*.env` + `.gitignore` + delete-on-seal defence-in-depth stack stops
-  needing to be defended.
+  each blob.
+- No plaintext in the working tree, ever. `ragenix -e` edits in a temp dir, so
+  the `secrets/*.env` + `.gitignore` + delete-on-seal stack stops needing to be
+  defended by discipline.
 - Rekeying is a command, not a manual loop over blobs.
 
 **Worse, unless explicitly designed around:**
 
-- **`set -a; source` is command injection** from vault contents into the
-  developer's shell (proven above). If we adopt agenix-shell, the shellHook must
-  parse the file, not source it — i.e. call the kept `ensure-env`.
-- **Blanket export.** The `nixos` repo's `fish`/`bash` `shellInit` exports every
-  key in `user.env.age` into *every* interactive shell. That puts all API keys in
-  the environment of every process the user starts — every `npm` postinstall,
-  every AI coding agent — where today `ensureEnv("KEY")` exposes one key to one
-  process that asked for it. That pattern already exists and is out of scope
-  here, but it must not be extended to the project vaults: keep the
-  `/run/agenix/*` file `0400` and let the CLI read it on demand. (Flagged
-  separately: the existing blanket export is its own weakness and needs its own
-  fix; adopting agenix here neither causes nor excuses it.)
-- **Ciphertext in the Nix store** (world-readable) is one more place a rotated
-  blob lingers, alongside git history. Rotation must still happen at the source.
+- **Never `source` a decrypted vault.** Proven above; the Nix package parses.
+- **Blanket export.** The `nixos` repo's shell init exports every key in
+  `user.env.age` into *every* interactive shell, handing all API keys to every
+  process the user starts — where `ensure-env KEY` hands one key to one process
+  that asked. That existing pattern is a separate weakness needing its own fix;
+  adopting agenix neither causes nor excuses it, and the project vaults must not
+  repeat it.
+- **Ciphertext in the Nix store** is one more place a rotated blob lingers,
+  alongside git history. Rotation still has to happen at the source.
 
-## Recommended shape
+## Remaining work
 
-Keep the contract, swap the backend:
-
-1. **Storage & rules:** agenix layout. `secrets/secrets.nix` replaces
-   `recipients.txt`; blobs stay ASCII-armored `age` files in git.
-2. **Editing:** `ragenix -e` / `ragenix --rekey`. Delete `secrets-seal.ts` and
-   `secrets-unseal.ts`.
-3. **Machines & services:** the agenix NixOS module, as `binp-nixos-infra`
-   already does — `age.secrets.<name>.path` into an `EnvironmentFile`.
-4. **Loading, everywhere else:** the kept loader, taught one new source layer —
-   *if an agenix path is configured and readable, read it; otherwise decrypt the
-   repo blob in-process as it does today*. That fallback is what keeps CI,
-   macOS, and non-NixOS machines working, and it is the deciding argument
-   against a Nix-only design.
-5. **Packaging:** expose `ensure-env` as a flake output (`packages.ensure-env`,
-   `apps.ensure-env`) plus an overlay, so it reaches `$PATH` via
-   `environment.systemPackages` or `nix run` instead of via a repo checkout and a
-   `PATH_add`. This is the "Nix package for handling them" — the package is the
-   *CLI*, not the secrets.
-6. **agenix-shell:** optional, per project, as a devShell convenience only — and
-   with `eval "$(ensure-env --all)"` in the shellHook rather than `set -a;
-   source`.
-
-## What would have to be true to go further
-
-A full Nix-only replacement (drop the in-process `age` decryption entirely) is
-feasible only if all of these hold, and today they do not:
-
-- Every consumer runs on a machine where a Nix activation or devShell has
-  already materialized the vault. exocortex's CLIs deliberately run anywhere.
-- CI has a path to the secrets that is not `nix develop` in the project flake.
-- macOS/non-NixOS collaborators are out of scope, or run nix-darwin with the
-  agenix module.
-
-Until then the honest answer is: adopt agenix for *managing* secrets, package
-`ensure-env` with Nix for *handling* them, and keep the in-process decrypt as the
-portable floor.
+1. Add `secrets/secrets.nix` and retire `recipients.txt`; adopt `ragenix -e` and
+   delete the seal/unseal scripts.
+2. Teach the in-process Bun loader to read an agenix-materialized path when one
+   is configured, keeping in-process decryption as the portable floor for CI,
+   macOS, and non-NixOS machines.
+3. Install the package where exocortex's `ensure-env` lives today, and drop the
+   `PATH_add` that points into a checkout.

@@ -6,3 +6,7 @@ secrets/*.env
 # dependencies / build
 node_modules/
 *.log
+
+# `nix build` output symlinks
+/result
+/result-*

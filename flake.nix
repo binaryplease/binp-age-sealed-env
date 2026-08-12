@@ -12,7 +12,16 @@
       nixpkgs,
       flake-utils,
     }:
-    flake-utils.lib.eachDefaultSystem (
+    # The overlay is system-independent, so it sits outside eachDefaultSystem:
+    # a NixOS or home-manager config adds this flake's overlay and then reaches
+    # `pkgs.ensure-env` from `environment.systemPackages` — the installation path
+    # that replaces "check the repo out and put its scripts on $PATH".
+    {
+      overlays.default = final: _prev: {
+        ensure-env = final.callPackage ./nix/ensure-env.nix { };
+      };
+    }
+    // flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
@@ -56,8 +65,18 @@
             type = "app";
             program = "${program}/bin/${name}";
           };
+        # The `ensure-env` CLI, built by Nix rather than shipped as a repo
+        # script: `age` is pinned by the derivation and the result is a
+        # self-contained store path, so it needs neither Bun nor a checkout to
+        # run. See nix/ensure-env.nix for the contract it keeps.
+        ensure-env = pkgs.callPackage ./nix/ensure-env.nix { };
       in
       {
+        packages = {
+          inherit ensure-env;
+          default = ensure-env;
+        };
+
         apps = {
           seal = mkVaultApp {
             name = "seal";
@@ -71,11 +90,15 @@
             name = "demo";
             scriptRelativePath = "src/demo.ts";
           };
+          ensure-env = {
+            type = "app";
+            program = "${ensure-env}/bin/ensure-env";
+          };
           default = self.apps.${system}.seal;
         };
 
         devShells.default = pkgs.mkShell {
-          packages = runtimeInputs;
+          packages = runtimeInputs ++ [ ensure-env ];
         };
       }
     );

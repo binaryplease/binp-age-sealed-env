@@ -39,15 +39,13 @@ Each approach gets its own write-up, with a worked example, under
   current method**, the pattern this repo implements.
 - [`concepts/agenix/`](concepts/agenix/README.md) — **agenix**, the Nix-native
   approach it's modeled on.
-- [`concepts/agenix-shell/`](concepts/agenix-shell/README.md) —
-  **agenix-shell**, agenix's storage decrypted with your own key on
-  `nix develop`.
 
 See [`concepts/README.md`](concepts/README.md#comparison) for the full
 dimension-by-dimension comparison table, and
 [`concepts/agenix-migration.md`](concepts/agenix-migration.md) for whether
 agenix plus a Nix-packaged CLI could replace this loader outright (short answer:
-it replaces sealing and storage, not `ensure-env`).
+it replaces sealing and storage, not `ensure-env` — so `ensure-env` became a Nix
+package instead).
 
 ## Layout
 
@@ -55,6 +53,8 @@ it replaces sealing and storage, not `ensure-env`).
 src/
   secrets.ts          # the loader: applyAgeSecrets() (best-effort) + ensureEnv() (fail-loud)
   demo.ts             # tiny example that loads the vault and reads two vars
+nix/
+  ensure-env.nix      # the same shell-facing CLI, built by Nix: no Bun, no checkout
 scripts/
   secrets-seal.ts     # encrypt  secrets/server.env  -> server.env.age   (agenix's "seal")
   secrets-unseal.ts   # decrypt  secrets/server.env.age -> server.env    (agenix's "-e" half)
@@ -114,8 +114,41 @@ nix run .#demo           # run the demo program
 nix run .#seal -- --user                 # seal your personal override
 nix run .#unseal -- secrets/other.env.age
 
-nix develop              # drop into a shell with bun + age + ssh on PATH
+nix develop              # drop into a shell with bun + age + ssh + ensure-env on PATH
 ```
+
+### `ensure-env` as a Nix package
+
+The `ensure-env` CLI is also a **package**, not just a repo script. `age` is
+pinned by the derivation and the result is self-contained in the store, so it
+needs neither Bun nor a checkout — which is what makes it installable rather
+than merely runnable:
+
+```fish
+nix run .#ensure-env -- --list           # straight from this flake
+nix profile install .#ensure-env         # …or put it on $PATH for good
+```
+
+```nix
+# In a NixOS or home-manager config — add the overlay, then the package:
+nixpkgs.overlays = [ inputs.binp-age-sealed-env.overlays.default ];
+environment.systemPackages = [ pkgs.ensure-env ];
+```
+
+The flags, the output formats, and the precedence are the same as
+`scripts/ensure-env.ts` — all three formats are byte-identical on the same vault
+— with two deliberate differences:
+
+- **A bare invocation prints help** and exits 0, instead of exiting 2.
+- **The vault is discovered, not resolved relative to the script**, because a
+  store path has no project next to it: `$VAULT_SECRETS_DIR` first, then a
+  directory baked in at build time (`callPackage ./nix/ensure-env.nix {
+  defaultSecretsDir = "/var/lib/vault/secrets"; }`), then the nearest `secrets/`
+  at or above the working directory holding a `*.env.age`. One installed binary
+  serves every checkout on the machine.
+
+Like the loader, it parses the vault as a dotenv document in memory — it never
+`source`s it, so a secret value containing `$(...)` stays data.
 
 ## Using it in your own project
 
@@ -216,6 +249,7 @@ so a leaked secret must be rotated at its source rather than merely re-sealed.
 
 | Variable | Purpose |
 |---|---|
+| `VAULT_SECRETS_DIR` | The `secrets/` directory to read (**Nix package only** — the Bun files resolve it relative to themselves). Skips discovery. |
 | `VAULT_USER` | Override the OS login name used to find a personal override file. |
 | `VAULT_AGE_IDENTITIES` | Comma/colon-separated SSH key paths to try for decryption (default `~/.ssh/id_ed25519`, `~/.ssh/id_rsa`). |
 | `AGE_BIN` | Force a specific `age`-compatible binary. |

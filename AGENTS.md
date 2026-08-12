@@ -27,6 +27,14 @@ The whole system is a handful of short files plus a `secrets/` dir:
 - `scripts/ensure-env.ts` — the shell-facing `ensure-env` CLI: guarantee named
   secrets are set (or `--all`/`--list`), then emit `export`/dotenv lines on stdout
   for a shell to `eval` or a dotenv parser to read.
+- `nix/ensure-env.nix` — the **same CLI, built by Nix** (`nix run .#ensure-env`,
+  `pkgs.ensure-env` via `overlays.default`). Pins `age`, needs no Bun and no
+  checkout. It keeps the same flags, output formats, and precedence — the three
+  formats are byte-identical to the TypeScript CLI's on the same vault — so if
+  you change one, change both. Its two deliberate differences are documented in
+  `README.md`: a bare invocation prints help, and the vault is *discovered*
+  (`$VAULT_SECRETS_DIR` → build-time default → nearest `secrets/` above the cwd)
+  because a store path has no project next to it.
 
 `README.md` and `secrets/README.md` are the canonical, up-to-date docs — read
 them before changing behavior.
@@ -45,6 +53,9 @@ bun run src/demo.ts                  # run the demo
 bun run scripts/secrets-seal.ts      # seal shared vault   (also: --user, --keep)
 bun run scripts/secrets-unseal.ts    # unseal for editing  (also: --user, --force)
 bun run --no-env-file scripts/ensure-env.ts KEY…   # guarantee secrets, print exports
+
+nix build .#ensure-env               # build the Nix-packaged CLI (shellcheck runs here)
+nix run .#ensure-env -- --list       # …and run it
 ```
 
 `ensure-env` runs with `--no-env-file` (via its shebang, the `ensure-env`
@@ -52,8 +63,17 @@ package script, and the `mise run ensure-env` task) so a stray project-root
 `.env` can't silently satisfy a `--check`; keep that flag when you invoke it.
 
 `mise.toml` and `package.json` scripts mirror these (`mise run demo`,
-`bun run secrets-seal`, …); a `flake.nix` exposes `nix run .#{demo,seal,unseal}`
-and `nix develop`. They're conveniences — plain `bun run …` always works.
+`bun run secrets-seal`, …); a `flake.nix` exposes
+`nix run .#{demo,seal,unseal,ensure-env}`, `packages.ensure-env`,
+`overlays.default`, and `nix develop`. They're conveniences — plain `bun run …`
+always works, except for the Nix package, which only Nix builds.
+
+`nix build .#ensure-env` runs **shellcheck** on the packaged script (that's
+`writeShellApplication`), so it is the closest thing this repo has to a linter.
+The bash it builds runs under `set -euo pipefail` in a **non-interactive** nixpkgs
+bash: no programmable-completion builtins (`compgen` is absent), and any unset
+variable is fatal — guard every environment read (`''${HOME:-}`), because this CLI
+runs from cron, CI, and daemons with a near-empty environment.
 
 ## A note for AI agents working here
 
@@ -74,7 +94,12 @@ needs it. See the **Security model** section in `README.md` for the full picture
 - **All loader diagnostics go to stderr** (`console.warn`), never stdout. The
   `ensure-env` CLI emits eval-able `export`/dotenv lines on stdout, so a stray
   log line there would corrupt what a shell `eval`s or a dotenv parser reads.
-  Keep new loader logging on `console.warn`/`console.error`.
+  Keep new loader logging on `console.warn`/`console.error` — and in
+  `nix/ensure-env.nix`, on the `warn` helper, which is `>&2` for the same reason.
+- **Never `source` or `eval` a decrypted vault.** Parse it as a dotenv document,
+  as `parseDotenv` and the Nix package both do. A vault sourced into a shell
+  executes any value containing `$(...)` and silently drops any value containing
+  a space — this was reproduced, it is not theoretical.
 - **The loader is best-effort and never throws.** A missing blob, missing `age`
   binary, or absent identity must `console.warn` and leave `process.env`
   untouched so the program still starts. Don't add throwing paths to
@@ -93,7 +118,15 @@ needs it. See the **Security model** section in `README.md` for the full picture
 - **Tool resolution order is deliberate:** `$AGE_BIN` → `age` → `rage` →
   `nix run nixpkgs#age`. Go `age` is preferred over `rage` (no locale
   dependency). Keep `AGE_CHILD_ENV` (`LC_ALL=C`) on every `age`/`rage` child —
-  it stops `rage`'s locale crash on macOS.
+  it stops `rage`'s locale crash on macOS. The Nix package has nothing to
+  resolve — the derivation pins Go `age`, `$AGE_BIN` survives as an escape hatch
+  only — but it still forces `LC_ALL=C`, because that escape hatch may point at
+  a `rage`.
+- **The two `ensure-env` implementations must not drift.** `scripts/ensure-env.ts`
+  and `nix/ensure-env.nix` are one contract with two builds: same flags, same
+  `export`/dotenv escaping, same precedence, same exit codes. Change one, change
+  the other, and re-check that the output still diffs clean on a vault holding
+  spaces, quotes, and backslashes.
 
 ## Conventions
 
